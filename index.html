@@ -315,8 +315,10 @@
         <button class="demo" data-demo="huecycle" disabled>Hue cycle ▶</button>
         <button class="demo" data-demo="theater" disabled>Theater ▶</button>
         <button class="demo" data-demo="walk" disabled>Walk ord ▶</button>
+        <button class="demo" data-demo="lightshow" disabled>Light show ▶</button>
+        <button class="demo" data-demo="timeout" disabled>Timeout test ⏱</button>
       </div>
-      <div class="hint"><b>Claim first</b> so the board accepts staging. Static/pattern demos stage once and commit; animated ones stream until <b>Stop</b>. Rainbow, hue-cycle and index map ignore the picker; the rest use it. “Index map” tints each LED by its index so you can confirm ordering.</div>
+      <div class="hint"><b>Claim first</b> so the board accepts staging. Static/pattern demos stage once and commit; animated ones stream until <b>Stop</b>. Rainbow, hue-cycle and index map ignore the picker; the rest use it. “Index map” tints each LED by its index so you can confirm ordering. “Light show” reads page 12 and drives the board <b>by light ordinal</b> (light-run / addressing 1), grouping by kind — a hue chase on buttons, a wave on case lights, a cyan pulse on turbo/player — and falls back to a moving rainbow if the board lists no lights. “Timeout test” commits a solid frame then goes <b>silent</b> (stops renewing the lease) and times how long the board holds the host frame before its keepalive/lease timeout returns it to its own animations — it reads page 1 to watch “host frame shown”, and leaves the claim lapsed when done.</div>
     </section>
 
     </div><!-- /tab-basic -->
@@ -588,6 +590,7 @@ let gridW = 0, gridH = 0;
 let pending = new Map();    // seq -> {cmd, resolve, reject, timer}
 let keepaliveTimer = null;
 let demoTimer = null, demoName = null, demoBusy = false;
+let showLights = null, showStart = 0;  // light-show demo: cached page-12 lights + start timestamp
 let ledColors = [];         // [{r,g,b}] per LED, host-side mirror
 let logLines = [];          // plain-text mirror of the log for export
 let deviceInfo = {};        // last-read HELLO/summary fields, for the export header
@@ -701,7 +704,13 @@ function explainRx(b0, status, bytes) {
   const base = b0 & ~REPLY;
   const st = STATUS[status] ?? ("status "+status);
   let note = "";
-  if (status === 4) note = " — not the current holder (claim lapsed / taken, or wrong generation)";
+  if (status === 4) {
+    note = " — not the current holder (claim lapsed / taken over, or wrong generation; in rc18 the generation gate applies to reads too)";
+    if (base !== CMD.CLAIM) { // rc18: a refused non-CLAIM request carries the current holder block at [3..24]
+      const tok = u32le(bytes, 3);
+      if (tok) { const nm = nameAt(bytes, 7, 16); note += `; held by 0x${tok.toString(16).padStart(8,"0")}${nm ? ` “${nm}”` : ""} gen ${bytes[24] & 7}`; }
+    }
+  }
   else if (status === 3) note = " — stale generation";
   else if (status === 1) note = " — command or argument unsupported by this firmware";
   else if (status === 2) note = ` — invalid argument (bad byte near offset ${bytes[3]})`;
@@ -1160,6 +1169,8 @@ async function getSummary() {
 }
 
 const u32le = (bytes, off) => (bytes[off] | (bytes[off+1]<<8) | (bytes[off+2]<<16) | (bytes[off+3]<<24)) >>> 0;
+// read a NUL-terminated name of at most `len` bytes starting at `off`
+const nameAt = (bytes, off, len) => { let s = ""; for (let i = 0; i < len; i++) { const c = bytes[off+i]; if (!c) break; s += String.fromCharCode(c); } return s; };
 // CLAIM reply holder group starts at [8]: [8..11] holder token (u32 LE), [12..27] name, [28] flags, [29] generation.
 const replyHolderToken = bytes => u32le(bytes, 8);
 // build + send a CLAIM; returns { r, token }. action: 0 take, 1 take over, 2 give up.
@@ -1729,6 +1740,100 @@ const ANIMS = {
   huecycle: (p,n)   => { const col = hsvToRgb((p*12)%360,1,1); return Array.from({length:n}, () => ({...col})); },
   theater:  (p,n,c) => Array.from({length:n}, (_,i) => (i+p)%3===0 ? {...c} : {...BLACK}),
 };
+// ---- Light show (modeled on the reference `hlp-show`) ------------------------
+// Reads page 12 (Lights) and drives the board BY LIGHT ORDINAL via a light-run
+// (addressing 1), grouping by light kind: a hue chase across buttons, a cosine
+// wave across case lights, and a cyan pulse on turbo/player lights. This is the
+// light-aware counterpart to the raw-LED demos above. If the board lists no
+// lights, it falls back to a moving rainbow over the LED extent (raw LED run),
+// matching hlp-show's own fallback. Timing is elapsed-time based (not per-tick),
+// so the animation runs at a fixed visual speed regardless of actual frame rate.
+
+// Read page 12 into numeric light records {ord, firstLED, count, kind, gx, gy}.
+async function readLightsForShow() {
+  const lights = [];
+  let start = 0, total = 0, stride = 0, guard = 0;
+  do {
+    const payload = new Uint8Array(9);
+    payload[0] = 12; payload[1] = start & 0xff; payload[2] = (start>>8)&0xff; // token 0 = no check
+    const r = await send(CMD.GET_PAGE, { payload });
+    if (r.status !== 0) { logErr(`light show: GET_PAGE 12 status ${STATUS[r.status]??r.status}`); break; }
+    const b = r.bytes, dvAll = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    total = dvAll.getUint16(6,true);
+    const count = b[8]; stride = b[9];
+    for (let i = 0; i < count; i++) {
+      const base = 12 + i*stride;
+      const dv = new DataView(b.buffer, b.byteOffset + base, Math.max(0, Math.min(stride, b.byteLength - base)));
+      lights.push({
+        ord: start + i,
+        firstLED: dv.byteLength > 1 ? dv.getUint16(0,true) : 0,
+        count:    dv.byteLength > 3 ? dv.getUint16(2,true) : 0,
+        kind:     dv.byteLength > 4 ? dv.getUint8(4) : 0,
+        gx:       dv.byteLength > 13 ? dv.getUint8(13) : 0,
+        gy:       dv.byteLength > 14 ? dv.getUint8(14) : 0,
+      });
+    }
+    if (count === 0) break;
+    start += count;
+  } while (start < total && ++guard < 64);
+  return lights;
+}
+
+// Build one color per light ordinal for the show at elapsed time t (seconds).
+// Groups by LIGHT_TYPE: 0 Button → chase, 1 Case/other → wave, 2 Turbo & 3-6 PLED → cyan pulse.
+// (The reference's exact hue offsets aren't published, so the hue math here is a faithful
+// approximation; the chase speed, wave shape and cyan pulse period match hlp-show.)
+function showColours(lights, t) {
+  const TAU = Math.PI * 2;
+  const out = lights.map(() => ({r:0,g:0,b:0}));
+  const buttons = lights.filter(l => l.kind === 0).sort((a,b) => a.gx - b.gx || a.gy - b.gy || a.ord - b.ord);
+  const wave    = lights.filter(l => l.kind === 1 || l.kind > 6).sort((a,b) => a.ord - b.ord);
+  const pulse   = lights.filter(l => l.kind === 2 || (l.kind >= 3 && l.kind <= 6));
+  const bN = buttons.length || 1;
+  buttons.forEach((l, i) => {                       // chase: 6 lights/sec, min level 0.15
+    let d = (t * 6 - i) % bN; if (d < 0) d += bN;
+    const level = Math.max(0.15, 1 - Math.min(d, bN - d));
+    out[l.ord] = hsvToRgb(((i / bN) * 360 + t * 60) % 360, 1, level);
+  });
+  const wN = wave.length || 1;
+  wave.forEach((l, i) => {                           // wave: cubed cosine, min bright 0.05
+    const p = Math.pow((Math.cos(TAU * (i / wN - t * 0.3)) + 1) / 2, 3);
+    out[l.ord] = hsvToRgb(((i / wN) * 360 + t * 30) % 360, 1, Math.max(0.05, p));
+  });
+  const cyan = Math.round(255 * (1 - Math.cos(TAU * t)) / 2); // pulse once per second
+  pulse.forEach(l => { out[l.ord] = { r:0, g:cyan, b:cyan }; });
+  return out;
+}
+
+// Stage a light-run (addressing 1) from ordinal 0, chunked across reports, commit on the last.
+async function stageLightRun(colors, quiet = false) {
+  const n = colors.length;
+  if (!n) return null;
+  const cap = Math.floor((REPORT_SIZE - 7) / PIXEL_SIZE[pixelFormat]);
+  let reply = null;
+  for (let start = 0; start < n; start += cap) {
+    const chunk = colors.slice(start, start + cap);
+    const last = start + cap >= n;
+    const r = await send(CMD.STAGE, last ? { payload: buildRun(ADDR_LIGHT_RUN, start, chunk), flags: FLAG.COMMIT_AFTER }
+                                         : { payload: buildRun(ADDR_LIGHT_RUN, start, chunk), noReply: true });
+    if (last) reply = r;
+  }
+  if (!quiet) logInfo(`light show: staged ${n} lights (light-run, +commit)`);
+  return reply;
+}
+
+// Mirror the per-ordinal show colors onto the LED grid (each light owns firstLED..+count LEDs).
+function mirrorLightsToGrid(lights, colors) {
+  for (const l of lights) {
+    const col = colors[l.ord] || {r:0,g:0,b:0};
+    for (let k = 0; k < l.count; k++) {
+      const idx = l.firstLED + k;
+      if (idx >= 0 && idx < ledColors.length) ledColors[idx] = {...col};
+    }
+  }
+  paintGrid();
+}
+
 // custom animated demos that drive the wire directly (not via the LED-run grid)
 const ANIMS_CUSTOM = {
   // hardware_lights phase 2: walk every light one at a time, white, by light ordinal (addressing 4)
@@ -1740,6 +1845,27 @@ const ANIMS_CUSTOM = {
     ledColors = ledColors.map((_,i) => i === ord ? {r:255,g:255,b:255} : {r:0,g:0,b:0}); // visual approx
     paintGrid();
   },
+  // light-aware show by light ordinal (page 12). Reads lights once on the first frame.
+  lightshow: async (phase) => {
+    if (phase === 0 || showLights === null) {
+      showLights = await readLightsForShow();
+      showStart = performance.now();
+      logInfo(showLights.length
+        ? `light show: ${showLights.length} lights (page 12), light-run by ordinal ▶`
+        : "light show: board lists no lights — moving-rainbow fallback over LED extent ▶");
+    }
+    const t = (performance.now() - showStart) / 1000;
+    if (showLights.length) {
+      const colors = showColours(showLights, t);
+      mirrorLightsToGrid(showLights, colors);
+      await stageLightRun(colors, true);
+    } else {                                   // fallback: moving rainbow over the raw LED run
+      const n = (ledExtent || ledColors.length) || 1;
+      ledColors = Array.from({length:n}, (_,i) => hsvToRgb((((i / n) + t * 0.4) * 360) % 360, 1, 1));
+      paintGrid();
+      await stageGrid(true);
+    }
+  },
 };
 
 function markDemo(name) {
@@ -1748,7 +1874,7 @@ function markDemo(name) {
 }
 function stopDemo() {
   if (demoTimer) { clearInterval(demoTimer); demoTimer = null; }
-  demoName = null; demoBusy = false;
+  demoName = null; demoBusy = false; showLights = null;
   if (els.btnDemoStop) els.btnDemoStop.disabled = true;
   markDemo(null);
 }
@@ -1756,6 +1882,7 @@ async function runDemo(name) {
   const n = ledColors.length;
   if (!n) { logErr("no LEDs — run GET_PAGE or set LED count"); return; }
   if (name === "off") { stopDemo(); await clearLeds(); return; }
+  if (name === "timeout") { await runTimeoutTest(); return; }
   const c = parseColor(els.color.value);
 
   if (PATTERNS[name]) {           // one-shot
@@ -1789,8 +1916,59 @@ async function runDemo(name) {
         }
       } catch (e) { logErr(e.message); stopDemo(); }
       finally { demoBusy = false; }
-    }, custom ? 250 : 120);
+    }, name === "lightshow" ? 60 : (custom ? 250 : 120));
   }
+}
+
+// ---- Timeout test (modeled on the reference `hlp-stream --timeout-test`) ------
+// Commit a solid frame, then go SILENT (stop renewing the lease) and time how long
+// the board keeps showing the host frame before the keepalive/lease timeout lapses
+// and it falls back to its own animations. We detect the fallback by polling page 1
+// and watching the "host frame shown" flag (bit 0) — a GET_PAGE read does NOT renew
+// the lease (only a CLAIM does), so the poll itself can't skew the result.
+async function runTimeoutTest() {
+  if (demoName === "timeout") { stopDemo(); return; }      // toggle off
+  if (generation === 0) { logErr("claim first — the timeout test needs a held claim to let lapse"); return; }
+  if (!ledColors.length) { logErr("no LEDs — run GET_PAGE or set LED count"); return; }
+  stopDemo();
+  demoName = "timeout"; markDemo("timeout");
+  els.btnDemoStop.disabled = false;
+
+  // stage a distinctive solid frame + commit, so the held host frame is visible
+  ledColors = ledColors.map(() => ({ ...parseColor(els.color.value) })); paintGrid();
+  const rep = await stageGrid(true);
+  if (rep && rep.status !== 0) {
+    logErr(`timeout test: commit rejected (${STATUS[rep.status]??rep.status}) — need a valid claim`);
+    stopDemo(); return;
+  }
+  logInfo(`timeout test: committed a solid frame; going silent (lease ${activeKeepaliveMs} ms). Watching page 1 "host frame shown"…`);
+
+  // go silent — stop renewing the lease (reads below don't renew it)
+  stopKeepalive();
+  if (els.autoKeepalive) els.autoKeepalive.checked = false;
+
+  const t0 = performance.now();
+  const maxWait = Math.max(activeKeepaliveMs * 4 + 2000, 8000); // generous ceiling
+  let held = true, elapsed = 0;
+  try {
+    while (demoName === "timeout") {
+      await sleep(100);
+      const r = await send(CMD.GET_PAGE, { payload: new Uint8Array([1, 0, 0]) }); // token 0 = no gen check
+      elapsed = performance.now() - t0;
+      if (r.status === 0 && !(r.bytes[12] & 0x01)) { held = false; break; } // bit0 = host frame shown
+      if (elapsed > maxWait) break;
+    }
+  } catch (e) { logErr(`timeout test: ${e.message}`); }
+
+  if (demoName !== "timeout")      logInfo("timeout test: stopped");
+  else if (!held)                  logInfo(`timeout test: board released the host frame after ${(elapsed/1000).toFixed(2)} s (lease ${activeKeepaliveMs} ms) — returned to its own animations ✓`);
+  else                             logErr(`timeout test: still showing the host frame after ${(elapsed/1000).toFixed(2)} s — no fallback within the window`);
+
+  // the lease was deliberately let lapse — reset local claim state (not an error)
+  generation = 0; holdingExclusive = false; claimToken = 0;
+  setClaimed(false); setClaimPhase("lapsed");
+  if (els.sHolder) els.sHolder.textContent = "— (lease let lapse by timeout test)";
+  stopDemo();
 }
 
 // A claim is a LEASE that only a CLAIM command renews — HELLO+KEEPALIVE does NOT extend it
