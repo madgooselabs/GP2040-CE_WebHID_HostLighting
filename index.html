@@ -181,6 +181,7 @@
         <div>Product</div><div class="mono" id="iProduct">—</div>
         <div>Protocol</div><div class="mono" id="iProto">—</div>
         <div>Board ID</div><div class="mono" id="iBoard">—</div>
+        <div>Capabilities</div><div class="mono" id="iCaps">—</div>
         <div>LED extent</div><div class="mono" id="iExtent">—</div>
         <div>LED limit</div><div class="mono" id="iLimit">—</div>
         <div>Render rate</div><div class="mono" id="iRate">—</div>
@@ -440,6 +441,18 @@
     </section>
 
     <section class="panel" style="margin-top:16px">
+      <h2>Simplified lighting report <span class="hint" style="margin:0;text-transform:none;letter-spacing:0;float:right">direct write · no claim</span></h2>
+      <div class="row">
+        <button id="btnLrDiscover" disabled>Discover interface</button>
+        <button id="btnLrFill" disabled>Fill (picker color)</button>
+        <button id="btnLrClear" disabled>Clear</button>
+        <span class="pill" id="lrState">Not checked</span>
+      </div>
+      <div class="row"><span class="hint mono" id="lrInfo" style="margin:0">—</span></div>
+      <div class="hint">rc16 can also expose a <b>separate, simplified HID interface</b> (<code>lightingreport</code>) that is <b>not</b> HLP: a fixed report of 3 bytes (R,G,B) per light that takes effect immediately — no claim, stage or commit. It's a <b>different HID collection</b> (Generic Desktop), so it needs its own one-time browser grant — click <b>Discover</b> and pick the board. It is <b>off by default</b> in firmware (needs Host Lighting enabled + a Lighting Report mode of On/Auto), so "not present" is the normal case and does not affect the HLP tests above. An active HLP live frame overrides it, so <b>release any claim</b> first to see it.</div>
+    </section>
+
+    <section class="panel" style="margin-top:16px">
       <h2>Events &amp; pages</h2>
       <div class="row">
         <label>Event mask <input type="text" id="subMask" value="0x0001" style="width:80px"></label>
@@ -451,8 +464,11 @@
         <button id="btnReadPage" disabled>Decode page</button>
       </div>
       <div class="row">
+        <button class="pagebtn" data-page="0" disabled>Identity</button>
         <button class="pagebtn" data-page="1" disabled>State</button>
         <button class="pagebtn" data-page="2" disabled>Modes</button>
+        <button class="pagebtn" data-page="3" disabled>Names</button>
+        <button class="pagebtn" data-page="4" disabled>Boot holds</button>
         <button class="pagebtn" data-page="8" disabled>Summary</button>
         <button class="pagebtn" data-page="9" disabled>Profiles</button>
         <button class="pagebtn" data-page="10" disabled>Controls</button>
@@ -539,6 +555,28 @@ const MAGIC_INPUT_MODE = [0x4D,0x4F,0x44,0x45]; // "MODE"
 const MAGIC_REBOOT     = [0x42,0x4F,0x4F,0x54]; // "BOOT"
 const RUN_CAPACITY_RGB = Math.floor((REPORT_SIZE - 7) / 3); // 19
 
+// ---- HELLO capability bitmaps (HLP 2.0 rc16) ----
+// The HELLO reply advertises what the firmware actually implements, so a host can
+// gate features instead of guessing from the version. Offsets are into the 64-byte reply.
+// Pre-rc16 firmware leaves this region zero; we detect that and skip all gating (graceful).
+const HELLO_QUEUE_LIMIT = 17;     // u8  — replies the board queues before the IN endpoint drains
+const HELLO_REQ_FLAGS   = 18;     // u8  — request-flag bits the board implements (0x7F in rc16)
+const HELLO_COMMANDS    = 19;     // 16 bytes [19..34] — bit N = command N supported (LSB first)
+const HELLO_PAGES       = 35;     // 4 bytes  [35..38] — bit N = page N present
+const HELLO_ADDRESSING  = 39;     // u16 LE   [39..40] — bit N = addressing mode N supported
+const HELLO_PIXEL_FMTS  = 41;     // u16 LE   [41..42] — bit N = pixel format N supported
+const HELLO_EVENTS      = 43;     // u16 LE   [43..44] — bit N = event N available
+const HELLO_EVENTS_EN   = 45;     // u16 LE   [45..46] — bit N = event N currently enabled
+const u16le = (b, off) => b[off] | (b[off+1] << 8);
+const popcount = x => { let n = 0; while (x) { x &= x - 1; n++; } return n; };
+
+// ---- Simplified lighting-report interface (separate HID function, not HLP) ----
+// rc16 can also expose a direct-write HID interface on Generic Desktop (usage page 0x01 /
+// usage 0x00): report IDs 1..N, 3 bytes (R,G,B) per light, 21 lights per 64-byte report, no
+// claim / stage / commit. It is OFF by default in firmware, so most boards won't have it —
+// detection is by HID enumeration alone (nothing in HELLO advertises it).
+const LR_USAGE_PAGE = 0x01, LR_USAGE = 0x00, LR_CHANNELS = 3;
+
 // ---- State ----
 let device = null;
 let sequence = Math.floor(Math.random() * 255);
@@ -560,13 +598,16 @@ let claimToken = 0;         // our granted claim token, reused to renew the leas
 let activeKeepaliveMs = 2000; // the board's current lease timeout (default 2000; changed by CONFIGURE)
 let verboseLog = false;     // "Explain" toggle: annotate every TX/RX with a plain-English decode
 let claimPhase = "unclaimed"; // for the claim/lease visualizer: unclaimed | held | lapsed
+let caps = null;            // parsed HELLO capability bitmaps, or null if the firmware doesn't advertise them (pre-rc16)
+let lrDevice = null;        // the simplified lighting-report HIDDevice (may be a separate interface)
+let lrCollection = null;    // its Generic-Desktop output collection
 
 // ---- DOM ----
 const $ = id => document.getElementById(id);
 const els = {};
 ["btnConnect","btnDisconnect","btnHello","btnSummary","btnClaim","btnConfigure",
  "btnRelease","btnFill","btnClear","btnCommit","btnStageGrid","btnDemoStop",
- "btnRaw","btnClearLog","btnCopyLog","btnSaveLog","status","claimState","grid","log","color","ledCount",
+ "btnRaw","btnClearLog","btnCopyLog","btnSaveLog","status","unsupported","claimState","grid","log","color","ledCount",
  "claimName","claimExclusive","takeover","keepaliveMs","autoKeepalive","pixelFmt",
  "sMode","sProfile","sPlayer","sAnim","sBright","sTakeover","sHolder","sFlags","stateFresh",
  "btnLetLapse","kaObserver","btnClaimShared","btnTakeover","btnStaleCommit","btnUnstage","btnBench","btnBenchAll","benchOut",
@@ -580,7 +621,8 @@ const els = {};
  "kbProfile","kbFirst","kbCodes","btnSetKeymap",
  "rebootTarget","btnReboot","inputMode","btnSetInputMode",
  "tgtAddr","tgtAddress","tgtCount","btnStageTarget","precAction","precLight","btnPrecedence",
- "iProduct","iProto","iBoard","iExtent","iLimit","iRate","iFormat","iGrid"].forEach(k => els[k] = $(k));
+ "btnLrDiscover","lrState","btnLrFill","btnLrClear","lrInfo",
+ "iProduct","iProto","iBoard","iCaps","iExtent","iLimit","iRate","iFormat","iGrid"].forEach(k => els[k] = $(k));
 
 // ---- Logging ----
 function hex(bytes, len) {
@@ -662,7 +704,7 @@ function explainRx(b0, status, bytes) {
   if (status === 4) note = " — not the current holder (claim lapsed / taken, or wrong generation)";
   else if (status === 3) note = " — stale generation";
   else if (status === 1) note = " — command or argument unsupported by this firmware";
-  else if (status === 2) note = " — invalid argument";
+  else if (status === 2) note = ` — invalid argument (bad byte near offset ${bytes[3]})`;
   else if (base === CMD.CLAIM && status === 0) note = ` — holder token 0x${replyHolderToken(bytes).toString(16)}, generation ${bytes[29]&7}`;
   return `↳ reply to ${cmdName(b0)}: ${st}${note}`;
 }
@@ -875,7 +917,7 @@ function setConnected(on) {
    "btnSetAnim","btnAnimOff","btnSetSpeed","btnSetBright","btnSetProfile",
    "btnSubscribe","btnReadPage","btnSetKeymap","btnReboot","btnSetInputMode",
    "btnStageTarget","btnPrecedence","btnUnstage","btnLetLapse","btnClaimShared","btnTakeover",
-   "btnStaleCommit","btnBench","btnBenchAll","btnConfRun"].forEach(k => els[k].disabled = !on);
+   "btnStaleCommit","btnBench","btnBenchAll","btnConfRun","btnLrDiscover"].forEach(k => els[k].disabled = !on);
   document.querySelectorAll("button.demo").forEach(b => b.disabled = !on);
   document.querySelectorAll("button.pagebtn").forEach(b => b.disabled = !on);
   if (!on) { setClaimed(false); stopDemo(); }
@@ -895,10 +937,11 @@ async function openDevice(d) {
   els.iProduct.textContent = device.productName || "(unnamed)";
   logInfo(`opened "${device.productName}" — ${device.collections.length} collection(s)`);
   setConnected(true);
-  generation = 0; holdingExclusive = false; claimToken = 0; setClaimPhase("unclaimed");
+  generation = 0; holdingExclusive = false; claimToken = 0; caps = null; setClaimPhase("unclaimed");
   await hello();
   await getSummary();
   await subscribe(); // auto-subscribe so the live state panel updates on events
+  discoverLightingReport(false); // quiet check for the separate simplified interface (no chooser)
 }
 async function connect() {
   try {
@@ -920,8 +963,79 @@ function onDisconnect() {
   stopKeepalive(); stopKaTicker(); stopDemo();
   if (device) { try { device.close(); } catch {} }
   device = null;
+  caps = null;
   setConnected(false);
+  applyCaps();            // clear capability gating (re-enable options for the next device)
+  resetLightingReport();  // forget the simplified-interface handle
   logInfo("device disconnected");
+}
+
+// ---- Simplified lighting-report interface (direct HID write; separate from HLP) ----
+function setLrState(kind, text) { els.lrState.className = "pill" + (kind === "ok" ? " ok" : kind === "bad" ? " bad" : ""); els.lrState.textContent = text; }
+function resetLightingReport() {
+  if (lrDevice && lrDevice !== device) { try { lrDevice.close(); } catch {} }
+  lrDevice = null; lrCollection = null;
+  els.btnLrFill.disabled = els.btnLrClear.disabled = true;
+  setLrState("", "Not checked"); els.lrInfo.textContent = "—";
+}
+// value bytes in a collection = number of 8-bit output items (3 per light, R/G/B)
+function reportValueBytes(col) {
+  let n = 0;
+  for (const rep of (col.outputReports || [])) for (const it of (rep.items || [])) n += (it.reportCount || 0);
+  return n;
+}
+function findLrCollection(devs) {
+  for (const d of (devs || [])) for (const c of (d.collections || []))
+    if (c.usagePage === LR_USAGE_PAGE && c.usage === LR_USAGE && (c.outputReports || []).length) return { dev: d, col: c };
+  return null;
+}
+async function discoverLightingReport(prompt = false) {
+  if (!("hid" in navigator)) { setLrState("bad", "unavailable"); return; }
+  try {
+    let found = findLrCollection(await navigator.hid.getDevices());
+    if (!found && prompt) {
+      // Separate HID interface → needs its own one-time grant. Filter to this board when we have one.
+      const filters = device ? [{ vendorId: device.vendorId }] : [];
+      const picked = await navigator.hid.requestDevice({ filters });
+      found = findLrCollection(picked) || findLrCollection(await navigator.hid.getDevices());
+    }
+    if (!found) {
+      resetLightingReport();
+      setLrState("", "Not present");
+      els.lrInfo.textContent = prompt ? "no Generic-Desktop lighting collection on the chosen device — it's off by default in firmware (enable Host Lighting + Lighting Report mode)"
+                                      : "not detected (off by default; click Discover to grant/recheck)";
+      deviceInfo.lightingReport = "absent";
+      logInfo("simplified lighting report: not present on this device");
+      return;
+    }
+    lrDevice = found.dev; lrCollection = found.col;
+    if (!lrDevice.opened) await lrDevice.open();
+    const vbytes = reportValueBytes(lrCollection);
+    const lights = Math.floor(vbytes / LR_CHANNELS);
+    const reports = lrCollection.outputReports.length;
+    els.btnLrFill.disabled = els.btnLrClear.disabled = lights === 0;
+    setLrState("ok", `present · ${lights} lights`);
+    els.lrInfo.textContent = `${lights} lights · ${reports} report${reports === 1 ? "" : "s"} · "${lrDevice.productName || "?"}"` + (lights === 0 ? " — interface present but 0 lights" : "");
+    deviceInfo.lightingReport = `present, ${lights} lights, ${reports} reports`;
+    logInfo(`simplified lighting report: ${lights} lights across ${reports} report(s)`);
+  } catch (e) { logErr("lighting-report discovery: " + e.message); }
+}
+async function lrWrite(color, label) {
+  if (!lrDevice || !lrCollection) return;
+  try {
+    if (!lrDevice.opened) await lrDevice.open();
+    let sent = 0;
+    for (const rep of lrCollection.outputReports) {
+      const count = (rep.items || []).reduce((a, it) => a + (it.reportCount || 0), 0);
+      if (!count) continue;
+      const data = new Uint8Array(count);
+      for (let i = 0; i < count; i++) data[i] = (i % 3 === 0) ? color.r : (i % 3 === 1) ? color.g : color.b;
+      await lrDevice.sendReport(rep.reportId, data);
+      sent++;
+    }
+    logInfo(`lighting report — ${label} (${sent} report${sent === 1 ? "" : "s"}); takes effect immediately, no commit`);
+    if (generation !== 0) logInfo("  note: you hold an HLP claim — its live frame overrides the lighting report. RELEASE to see it.");
+  } catch (e) { logErr("lighting-report write: " + e.message); }
 }
 
 async function hello() {
@@ -936,8 +1050,83 @@ async function hello() {
     deviceInfo.protocol = `${magic} v${b[7]}.${b[8]}`;
     deviceInfo.board = boardId.trim() || hex(b.slice(9,17));
     deviceInfo.vid = device.vendorId; deviceInfo.pid = device.productId;
+    caps = parseHelloCaps(b);   // rc16 capability bitmaps, or null on older firmware
+    applyCaps();
     if (magic !== "GPHL") logErr(`unexpected magic "${magic}"`);
   } catch (e) { logErr(e.message); }
+}
+
+// Parse the HELLO capability bitmaps. Returns null when the firmware doesn't advertise them
+// (pre-rc16): we key off the HELLO-command bit, which every capability-aware build sets and
+// older firmware leaves clear — so a missing structure degrades to "no gating", not a crash.
+function parseHelloCaps(b) {
+  const bit = (base, n) => (b[base + (n >> 3)] >> (n & 7)) & 1;
+  if (!bit(HELLO_COMMANDS, CMD.HELLO)) return null; // structure absent → caller leaves everything enabled
+  const commands = Array.from(b.slice(HELLO_COMMANDS, HELLO_COMMANDS + 16));
+  const pages = Array.from(b.slice(HELLO_PAGES, HELLO_PAGES + 4));
+  const reqFlags = b[HELLO_REQ_FLAGS];
+  const pixelFmts = u16le(b, HELLO_PIXEL_FMTS), addressing = u16le(b, HELLO_ADDRESSING);
+  const events = u16le(b, HELLO_EVENTS), eventsEnabled = u16le(b, HELLO_EVENTS_EN);
+  const abit = (arr, n) => (arr[n >> 3] >> (n & 7)) & 1;
+  return {
+    queueLimit: b[HELLO_QUEUE_LIMIT], reqFlags, commands, pages,
+    pixelFmts, addressing, events, eventsEnabled,
+    hasCommand: n => !!abit(commands, n), hasPage: n => !!abit(pages, n),
+    hasPixelFormat: n => !!((pixelFmts >> n) & 1), hasAddressing: n => !!((addressing >> n) & 1),
+    hasEvent: n => !!((events >> n) & 1), hasReqFlag: n => !!((reqFlags >> n) & 1),
+  };
+}
+
+// A select <option> that the firmware doesn't advertise: disable it and tag the label once.
+function gateOption(opt, supported) {
+  opt.disabled = !supported;
+  const tag = " (n/a)";
+  if (!supported && !opt.textContent.endsWith(tag)) opt.textContent += tag;
+  if (supported && opt.textContent.endsWith(tag)) opt.textContent = opt.textContent.slice(0, -tag.length);
+}
+// command id -> button; disabled (with a tooltip) when the HELLO commands bitmap omits it.
+const CAP_CMD_BTNS = [
+  ["btnSubscribe", CMD.SUBSCRIBE], ["btnConfigure", CMD.CONFIGURE],
+  ["btnSetProfile", CMD.SET_PROFILE], ["btnSetAnim", CMD.SET_ANIMATION], ["btnAnimOff", CMD.SET_ANIMATION],
+  ["btnSetSpeed", CMD.SET_ANIMATION_SPEED], ["btnSetBright", CMD.SET_BRIGHTNESS],
+  ["btnSetKeymap", CMD.SET_KEYBOARD_MAPPING], ["btnSetInputMode", CMD.SET_INPUT_MODE], ["btnReboot", CMD.REBOOT],
+];
+// Gate the UI to what the board advertises. With caps===null (older firmware) nothing is
+// gated — every control stays as setConnected left it, preserving the pre-rc16 behavior.
+function applyCaps() {
+  const on = !!(device && device.opened);
+  [...els.pixelFmt.options].forEach(o => gateOption(o, !caps || caps.hasPixelFormat(+o.value)));
+  [...els.tgtAddr.options].forEach(o => gateOption(o, !caps || caps.hasAddressing(+o.value)));
+  // if the selected pixel format just became unavailable, fall back to the first supported one
+  if (els.pixelFmt.selectedOptions[0] && els.pixelFmt.selectedOptions[0].disabled) {
+    const first = [...els.pixelFmt.options].find(o => !o.disabled);
+    if (first) { els.pixelFmt.value = first.value; pixelFormat = parseInt(first.value, 10) || 0; }
+  }
+  if (els.tgtAddr.selectedOptions[0] && els.tgtAddr.selectedOptions[0].disabled) {
+    const first = [...els.tgtAddr.options].find(o => !o.disabled);
+    if (first) els.tgtAddr.value = first.value;
+  }
+  document.querySelectorAll("button.pagebtn").forEach(btn => {
+    const p = parseInt(btn.dataset.page, 10), ok = !caps || caps.hasPage(p);
+    btn.disabled = !on || !ok;
+    btn.title = ok ? "" : "Not advertised by this firmware (HELLO pages bitmap)";
+  });
+  if (on) CAP_CMD_BTNS.forEach(([k, c]) => {
+    if (caps && !caps.hasCommand(c)) { els[k].disabled = true; els[k].title = "Not advertised by this firmware (HELLO commands bitmap)"; }
+    else els[k].title = "";
+  });
+  renderCaps();
+}
+function renderCaps() {
+  if (!els.iCaps) return;
+  if (!caps) { els.iCaps.textContent = device && device.opened ? "not advertised (pre-rc16)" : "—"; deviceInfo.caps = null; return; }
+  const fmts = [[PIXEL_RGB, "RGB"], [PIXEL_RGBW, "RGBW"], [PIXEL_RGB565, "RGB565"]]
+    .filter(([n]) => caps.hasPixelFormat(n)).map(([, s]) => s).join("/") || "none";
+  const nCmds = caps.commands.reduce((a, x) => a + popcount(x), 0);
+  const nPages = caps.pages.reduce((a, x) => a + popcount(x), 0);
+  els.iCaps.textContent = `${nCmds} cmds · ${nPages} pages · ${fmts} · queue ${caps.queueLimit}`;
+  els.iCaps.title = `request flags 0x${caps.reqFlags.toString(16).padStart(2,"0")} · addressing 0x${caps.addressing.toString(16).padStart(4,"0")} · events 0x${caps.events.toString(16).padStart(4,"0")} (enabled 0x${caps.eventsEnabled.toString(16).padStart(4,"0")})`;
+  deviceInfo.caps = `${nCmds} cmds, ${nPages} pages, formats ${fmts}, queue ${caps.queueLimit}, reqflags 0x${caps.reqFlags.toString(16)}, addressing 0x${caps.addressing.toString(16)}, events 0x${caps.events.toString(16)}`;
 }
 
 async function getSummary() {
@@ -1325,6 +1514,16 @@ async function conformanceReport() {
       add("SUBSCRIBE events", r.status===0 ? "PASS" : "FAIL", `status ${STATUS[r.status]??r.status}`);
     } catch (e) { add("SUBSCRIBE events", "FAIL", e.message); }
 
+    // --- Capability advertisement (rc16 HELLO bitmaps) ---
+    if (caps) {
+      add("HELLO advertises capabilities", "PASS",
+          `${caps.commands.reduce((a,x)=>a+popcount(x),0)} cmds, ${caps.pages.reduce((a,x)=>a+popcount(x),0)} pages, queue ${caps.queueLimit}`);
+      const fmts = [[PIXEL_RGB,"RGB"],[PIXEL_RGBW,"RGBW"],[PIXEL_RGB565,"RGB565"]].filter(([n])=>caps.hasPixelFormat(n)).map(([,s])=>s).join("/");
+      add("Advertised pixel formats", "INFO", fmts || "none");
+    } else {
+      add("HELLO advertises capabilities", "INFO", "not advertised (pre-rc16 firmware) — capability gating disabled");
+    }
+
     // --- Claim / lease ---
     if (weClaimed) {
       const exclusive = els.claimExclusive.checked;
@@ -1344,6 +1543,7 @@ async function conformanceReport() {
 
       // --- Pixel formats ---
       for (const fmt of [PIXEL_RGB, PIXEL_RGBW, PIXEL_RGB565]) {
+        if (caps && !caps.hasPixelFormat(fmt)) { add(`Pixel format ${FMT_NAMES[fmt]}`, "SKIP", "not advertised in HELLO"); continue; }
         pixelFormat = fmt;
         try { const r = await stageGrid(true);
           add(`Pixel format ${FMT_NAMES[fmt]}`, r && r.status===0 ? "PASS" : "FAIL", r ? `STAGE+COMMIT → ${STATUS[r.status]??r.status}` : "no reply");
@@ -1353,6 +1553,7 @@ async function conformanceReport() {
 
       // --- Addressing modes (one tiny entry each) ---
       for (const addr of [ADDR_LED_RUN, ADDR_LIGHT_RUN, ADDR_LIGHT, ADDR_PIN, ADDR_KIND]) {
+        if (caps && !caps.hasAddressing(addr)) { add(`Addressing: ${ADDR_NAMES[addr]}`, "SKIP", "not advertised in HELLO"); continue; }
         try {
           const c = parseColor(els.color.value);
           const payload = (addr===ADDR_LED_RUN||addr===ADDR_LIGHT_RUN) ? buildRun(addr,0,[c]) : buildEntries(addr,[{a:0,c}]);
@@ -1406,6 +1607,8 @@ function buildConformanceMarkdown(checks) {
   L.push("");
   L.push("- Generated: " + new Date().toISOString());
   L.push("- Device: " + (deviceInfo.product ?? "—") + " · protocol " + (deviceInfo.protocol ?? "—") + " · " + (deviceInfo.summary ?? "—"));
+  L.push("- Capabilities: " + (deviceInfo.caps ?? "not advertised (pre-rc16)"));
+  L.push("- Simplified lighting report: " + (deviceInfo.lightingReport ?? "not checked"));
   L.push("");
   L.push("| Result | Check | Detail |");
   L.push("|---|---|---|");
@@ -1875,6 +2078,8 @@ function buildLogText() {
   lines.push("Protocol: " + (deviceInfo.protocol ?? "—"));
   lines.push("Board ID: " + (deviceInfo.board ?? "—"));
   lines.push("Summary:  " + (deviceInfo.summary ?? "—"));
+  lines.push("Caps:     " + (deviceInfo.caps ?? "not advertised (pre-rc16)"));
+  lines.push("LightRpt: " + (deviceInfo.lightingReport ?? "not checked"));
   lines.push("");
   lines.push("## Log (" + logLines.length + " lines)");
   lines.push(...logLines);
@@ -1954,6 +2159,9 @@ els.tourPlain.onclick = () => setTourLevel("plain");
 els.tourTech.onclick = () => setTourLevel("tech");
 els.btnConfRun.onclick = conformanceReport;
 els.btnConfCopy.onclick = copyConformance;
+els.btnLrDiscover.onclick = () => discoverLightingReport(true);
+els.btnLrFill.onclick = () => lrWrite(parseColor(els.color.value), "filled #" + els.color.value.slice(1));
+els.btnLrClear.onclick = () => lrWrite({r:0,g:0,b:0}, "cleared");
 els.btnIntro.onclick = openIntro;
 els.introNext.onclick = introNext;
 els.introBack.onclick = introBack;

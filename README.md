@@ -9,6 +9,15 @@ over WebHID. It's a hand-rolled port of the transport in
 > ⚠️ **Test implementation.** Byte layouts were derived from the project's spec,
 > `protocol.py`, and `tests/vectors/vectors.json` — but this has not yet been run
 > against real hardware. Treat the first run as verification.
+>
+> 🔄 **Re-synced 2026-11-13** against the rc16 firmware
+> ([djGLiTCH/GP2040-CE @ `20261113-hlp-v2.0-rc16`](https://github.com/djGLiTCH/GP2040-CE/tree/20261113-hlp-v2.0-rc16))
+> and the reference library ([djGLiTCH/gp2040ce-hostlighting](https://github.com/djGLiTCH/gp2040ce-hostlighting),
+> `main`). Every command ID, status code, request flag, addressing mode, pixel/chain
+> format, event bit, HELLO capability offset, GET_PAGE header, and page-8 field layout
+> **still matches** — no protocol drift. Upstream has only *added* detail (a reserved
+> command range `0x50–0x6F`, the full page map, named lights in the lighting report);
+> no command, page, event, format, or addressing mode was changed or removed.
 
 ## Requirements
 
@@ -52,7 +61,10 @@ longer Advanced panels. The lighting panels are split into two tabs:
 
 1. **Connect** → `requestDevice` filtered on usage page `0xFF47`, then auto-sends
    `HELLO` and `GET_PAGE` (summary).
-2. **HELLO** → reads magic `GPHL`, protocol version, board ID, queue limit.
+2. **HELLO** → reads magic `GPHL`, protocol version, board ID, queue limit, and
+   (rc16) the **capability bitmaps** — which commands, pages, pixel formats,
+   addressing modes and events the firmware actually implements. The tester gates
+   its UI to what's advertised (see *Capability gating* below).
 3. **GET_PAGE (summary, page 8)** → LED extent, LED limit, render rate, color
    format, and grid size. The LED grid is sized from the reported extent.
 4. **CLAIM** → takes the lighting with a random 32-bit token and your app name
@@ -75,8 +87,9 @@ longer Advanced panels. The lighting panels are split into two tabs:
 10. **Raw command** → craft any command/flags/payload by hand and see the reply.
 11. **Demo scenarios** → one-click test patterns (see below).
 12. **Events & pages** → `SUBSCRIBE` (event mask; bit 0 = STATE_CHANGED) and a
-    **page decoder**: pick a page (quick buttons for State/Modes/Summary/Profiles/
-    Controls/Keymap/Lights/Animations, or any number) and it walks the page's
+    **page decoder**: pick a page (quick buttons for the full current map —
+    Identity/State/Modes/Names/Boot-holds/Summary/Profiles/Controls/Keymap/Lights/
+    Animations, or any number) and it walks the page's
     record continuations, splits by the reply's stride, and renders every field
     labeled — with enum names for actions (B1, L3…), light kinds (PLED1, Case…),
     and animation effects. Raw hex of each reply still goes to the log. See below.
@@ -156,6 +169,40 @@ differently between builds.
 - **Pixel formats** — a Format selector (RGB / RGBW / RGB565) on the Lighting panel
   drives FILL, STAGE, and the demos. RGBW sends `W = min(r,g,b)` so the white
   channel lights up; RGB565 packs red 11–15, green 5–10, blue 0–4.
+- **Capability gating** (rc16) — on connect the tester parses the HELLO capability
+  bitmaps (`[17]` queue limit, `[18]` request flags, `[19..34]` commands, `[35..38]`
+  pages, `[39..40]` addressing, `[41..42]` pixel formats, `[43..46]` events) and
+  shows a one-line summary in **Device info → Capabilities**. Pixel formats and
+  addressing modes the firmware doesn't advertise are greyed out (tagged `(n/a)`),
+  unadvertised page buttons and optional commands are disabled with a tooltip, and
+  the Conformance report **skips** (rather than fails) anything not advertised. This
+  **degrades gracefully**: firmware that doesn't carry the bitmaps (pre-rc16, where
+  the region reads zero) is detected and *nothing* is gated — the tool behaves
+  exactly as before.
+- **Simplified lighting report** (Advanced, rc16) — rc16 can also expose a separate,
+  simplified HID interface (`lightingreport`) that is **not** HLP: a fixed report of
+  3 bytes (R,G,B) per light that takes effect immediately, with no claim / stage /
+  commit. It lives on a **different HID collection** (Generic Desktop, usage page
+  `0x01` / usage `0x00`), so *Discover interface* does a one-time WebHID grant for it,
+  then *Fill* / *Clear* write LED colors directly. It's **off by default** in firmware
+  (needs Host Lighting enabled + a Lighting Report mode of On/Auto), so the common
+  result is a graceful **"Not present"** — which doesn't affect any HLP testing. An
+  active HLP live frame overrides it, so release any claim first to see it.
+
+  **Report-ID compatibility.** This interface follows the de-facto "Arduino HID
+  Lighting" / BTools convention (Generic Desktop · Ordinal usage page `0x0A` · one
+  8-bit value per light · RGB as three consecutive ordinals), the same model
+  [mon/Arduino-HID-Lighting](https://github.com/mon/Arduino-HID-Lighting) uses and
+  what spice2x / BTools look for — so descriptor-parsing hosts should recognize it.
+  The one deliberate departure: that reference is **report-ID-less** and caps at 63
+  lights (a single flat `N`-byte report), whereas the GP2040-CE firmware **always
+  uses `REPORT_ID 1`** and splits every 63 value-bytes into further report IDs
+  (`2`, `3`, …) to scale past 63 lights. Any host that reads the descriptor and
+  respects report IDs (spice2x, BTools, the OS HID report API) handles this
+  transparently; only a hand-rolled host that assumes *no* report ID and writes one
+  flat buffer would be off. The tester drives the report-ID model (one OUTPUT report
+  per `reportId`), so a successful Fill confirms that framing before you reach
+  spice2x — verify the full split on a real chain with >63 lights.
 - **Claim probes** (Claim panel) — *2nd claim (shared)* (new token under a shared
   claim), *Takeover* (claim action 1), and *Stale-gen COMMIT* (deliberately wrong
   generation → expect STALE/CLAIMED). Watch the reply status.
@@ -213,7 +260,11 @@ For a team coming up to speed on the protocol and weighing a merge:
   lease, all three pixel formats, the addressing modes, stale-generation rejection, UNSTAGE)
   and emits a pass/fail/skip/info table as **Markdown** to paste straight into the PR. It
   claims and releases on its own (reusing an existing claim if you hold one), and pauses
-  periodic renewal while it runs. *Copy Markdown* puts the report on the clipboard.
+  periodic renewal while it runs. On rc16 it records the advertised capabilities and
+  **skips** any pixel format or addressing mode HELLO says is unsupported (so an honest
+  "not implemented" doesn't read as a failure). *Copy Markdown* puts the report on the
+  clipboard; the Markdown and the log export both carry the capability + lighting-report
+  lines in their header.
 
 ## Page decoder
 
@@ -237,6 +288,11 @@ reply's record area (from byte 12) by the stride, and labels the fields:
 | 12 Lights | first LED, count, kind (LightType), flags, owner pin/action/instance, grid cell, palette |
 | 13 Animations | enabled, idle/pressed/case effects (named), idle/pressed/case speeds |
 
+Pages **0 Identity** and **4 Boot holds** are advertised by rc16 and have quick
+buttons, but no named decoder yet — they render as raw hex records (the decoder
+falls back to a hex dump for any page without a field map). Pages 5–7 and 14–15 are
+free, 16–23 are diagnostics (none defined in 2.0), and 24–31 are reserved.
+
 Enum values are shown as `n (Name)` — e.g. action `5 (B1)`, kind `1 (Case)`,
 effect `3 (Chase index)` — and sentinels are spelled out (`0xFFFF` → `off`/`unlit`,
 `0xFF`/`0x8000` → `none`). Field offsets for pages 1/2/8 are confirmed against the
@@ -252,9 +308,13 @@ so if a field looks off on real hardware, cross-check the raw hex in the log.
 | Framing | `[0]` command, `[1]` sequence, `[2]` flags, `[3..63]` payload (LE) |
 | Reply | `cmd \| 0x80`, status in `[2]` (0 OK, 1 unsupported, 2 invalid, 3 stale, 4 claimed) |
 | Event | starts with `0x80`, event number in `[1]` |
-| Flags | `0x01` commit-after, `0x02` no-reply, `0x04` keepalive, `0x08` holder, bits 4-6 generation |
+| Flags | `0x01` commit-after, `0x02` no-reply, `0x04` keepalive, `0x08` holder, bits 4-6 generation, bit 7 reserved (send 0) |
+| Command ranges | `0x10–0x2F` claim-holder commands (keepalive-gated), `0x50–0x6F` reserved for new groups; a request with command `0x00` or bit 7 set is ignored |
+| INVALID reply | status `2` carries the offset of the bad byte at `[3]` (shown in the Explain log) |
 | STAGE run payload | `[3]` addressing\|(format<<4), `[4..5]` first LED (LE u16), `[6]` count, `[7..]` pixels |
 | Pixels | always sent R,G,B; board converts to its chain format (GRB/RGB/GRBW/RGBW) |
+| HELLO caps (rc16) | `[17]` queue limit, `[18]` request flags, `[19..34]` commands, `[35..38]` pages, `[39..40]` addressing, `[41..42]` pixel formats, `[43..44]` events, `[45..46]` events enabled — each a bit-N-per-id bitmap, LSB first |
+| Lighting report (rc16) | separate HID interface — Generic Desktop usage page `0x01` / usage `0x00`, report IDs `1..N`, 3 bytes (R,G,B) per light, 21 lights per 64-byte report, no claim/commit; off by default |
 
 ### WebHID vs hidapi
 
@@ -281,3 +341,14 @@ without that leading byte, so it lines up with what you'll see in the log here.
   the chooser shows nothing, add a VID/PID filter — the project's udev rule lists
   `24c6:5bad`, `cafe:0001`, `10c4:82c0`, `2e8a:10c6` as examples (mode-dependent,
   user-overridable).
+- **rc16 capability bitmaps** — offsets/bit order are taken from
+  [djGLiTCH/GP2040-CE @ `20261113-hlp-v2.0-rc16`](https://github.com/djGLiTCH/GP2040-CE/tree/20261113-hlp-v2.0-rc16)
+  (`src/hostlighting.cpp`: `setBit`, `HELLO_*` offsets). Presence is detected via the
+  HELLO-command bit being set; firmware that leaves the region zero is treated as
+  "not advertised" and no gating is applied.
+- **Simplified lighting report** — layout is from that branch's
+  `headers/lightingreport.h` / `src/lightingreport.cpp`. Because it's a separate HID
+  interface that may appear as its own `HIDDevice`, discovery enumerates all granted
+  devices for a Generic-Desktop (`0x01`/`0x00`) output collection and may need its own
+  grant via *Discover interface*. Report/light counts are read from the WebHID
+  collection info; verify the write path against a board that actually has it enabled.
