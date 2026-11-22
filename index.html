@@ -451,7 +451,7 @@
         <span class="pill" id="lrState">Not checked</span>
       </div>
       <div class="row"><span class="hint mono" id="lrInfo" style="margin:0">—</span></div>
-      <div class="hint">rc16 can also expose a <b>separate, simplified HID interface</b> (<code>lightingreport</code>) that is <b>not</b> HLP: a fixed report of 3 bytes (R,G,B) per light that takes effect immediately — no claim, stage or commit. It's a <b>different HID collection</b> (Generic Desktop), so it needs its own one-time browser grant — click <b>Discover</b> and pick the board. It is <b>off by default</b> in firmware (needs Host Lighting enabled + a Lighting Report mode of On/Auto), so "not present" is the normal case and does not affect the HLP tests above. An active HLP live frame overrides it, so <b>release any claim</b> first to see it.</div>
+      <div class="hint">HLP 2.0 can also expose a <b>separate, simplified HID interface</b> (<code>lightingreport</code>) that is <b>not</b> HLP: a fixed report of 3 bytes (R,G,B) per light that takes effect immediately — no claim, stage or commit. It's a <b>different HID collection</b> (Generic Desktop), so it needs its own one-time browser grant — click <b>Discover</b> and pick the board. It is <b>off by default</b> in firmware (needs Host Lighting enabled + a Lighting Report mode of On/Auto), so "not present" is the normal case and does not affect the HLP tests above. An active HLP live frame overrides it, so <b>release any claim</b> first to see it.</div>
     </section>
 
     <section class="panel" style="margin-top:16px">
@@ -557,12 +557,13 @@ const MAGIC_INPUT_MODE = [0x4D,0x4F,0x44,0x45]; // "MODE"
 const MAGIC_REBOOT     = [0x42,0x4F,0x4F,0x54]; // "BOOT"
 const RUN_CAPACITY_RGB = Math.floor((REPORT_SIZE - 7) / 3); // 19
 
-// ---- HELLO capability bitmaps (HLP 2.0 rc16) ----
+// ---- HELLO capability bitmaps (HLP 2.0) ----
 // The HELLO reply advertises what the firmware actually implements, so a host can
 // gate features instead of guessing from the version. Offsets are into the 64-byte reply.
-// Pre-rc16 firmware leaves this region zero; we detect that and skip all gating (graceful).
+// A build that doesn't advertise them leaves this region zero; we detect that and skip all
+// gating (graceful). Merged upstream in GP2040-CE PR #1691 (HLP 2.0 final).
 const HELLO_QUEUE_LIMIT = 17;     // u8  — replies the board queues before the IN endpoint drains
-const HELLO_REQ_FLAGS   = 18;     // u8  — request-flag bits the board implements (0x7F in rc16)
+const HELLO_REQ_FLAGS   = 18;     // u8  — request-flag bits the board implements (0x7F in current builds)
 const HELLO_COMMANDS    = 19;     // 16 bytes [19..34] — bit N = command N supported (LSB first)
 const HELLO_PAGES       = 35;     // 4 bytes  [35..38] — bit N = page N present
 const HELLO_ADDRESSING  = 39;     // u16 LE   [39..40] — bit N = addressing mode N supported
@@ -573,7 +574,7 @@ const u16le = (b, off) => b[off] | (b[off+1] << 8);
 const popcount = x => { let n = 0; while (x) { x &= x - 1; n++; } return n; };
 
 // ---- Simplified lighting-report interface (separate HID function, not HLP) ----
-// rc16 can also expose a direct-write HID interface on Generic Desktop (usage page 0x01 /
+// HLP 2.0 can also expose a direct-write HID interface on Generic Desktop (usage page 0x01 /
 // usage 0x00): report IDs 1..N, 3 bytes (R,G,B) per light, 21 lights per 64-byte report, no
 // claim / stage / commit. It is OFF by default in firmware, so most boards won't have it —
 // detection is by HID enumeration alone (nothing in HELLO advertises it).
@@ -601,7 +602,7 @@ let claimToken = 0;         // our granted claim token, reused to renew the leas
 let activeKeepaliveMs = 2000; // the board's current lease timeout (default 2000; changed by CONFIGURE)
 let verboseLog = false;     // "Explain" toggle: annotate every TX/RX with a plain-English decode
 let claimPhase = "unclaimed"; // for the claim/lease visualizer: unclaimed | held | lapsed
-let caps = null;            // parsed HELLO capability bitmaps, or null if the firmware doesn't advertise them (pre-rc16)
+let caps = null;            // parsed HELLO capability bitmaps, or null if the firmware doesn't advertise them
 let lrDevice = null;        // the simplified lighting-report HIDDevice (may be a separate interface)
 let lrCollection = null;    // its Generic-Desktop output collection
 
@@ -705,8 +706,8 @@ function explainRx(b0, status, bytes) {
   const st = STATUS[status] ?? ("status "+status);
   let note = "";
   if (status === 4) {
-    note = " — not the current holder (claim lapsed / taken over, or wrong generation; in rc18 the generation gate applies to reads too)";
-    if (base !== CMD.CLAIM) { // rc18: a refused non-CLAIM request carries the current holder block at [3..24]
+    note = " — not the current holder (claim lapsed / taken over, or wrong generation; the generation gate applies to reads too)";
+    if (base !== CMD.CLAIM) { // a refused non-CLAIM request carries the current holder block at [3..24]
       const tok = u32le(bytes, 3);
       if (tok) { const nm = nameAt(bytes, 7, 16); note += `; held by 0x${tok.toString(16).padStart(8,"0")}${nm ? ` “${nm}”` : ""} gen ${bytes[24] & 7}`; }
     }
@@ -1059,15 +1060,15 @@ async function hello() {
     deviceInfo.protocol = `${magic} v${b[7]}.${b[8]}`;
     deviceInfo.board = boardId.trim() || hex(b.slice(9,17));
     deviceInfo.vid = device.vendorId; deviceInfo.pid = device.productId;
-    caps = parseHelloCaps(b);   // rc16 capability bitmaps, or null on older firmware
+    caps = parseHelloCaps(b);   // HLP 2.0 capability bitmaps, or null when a build doesn't advertise them
     applyCaps();
     if (magic !== "GPHL") logErr(`unexpected magic "${magic}"`);
   } catch (e) { logErr(e.message); }
 }
 
-// Parse the HELLO capability bitmaps. Returns null when the firmware doesn't advertise them
-// (pre-rc16): we key off the HELLO-command bit, which every capability-aware build sets and
-// older firmware leaves clear — so a missing structure degrades to "no gating", not a crash.
+// Parse the HELLO capability bitmaps. Returns null when the firmware doesn't advertise them:
+// we key off the HELLO-command bit, which every capability-aware build sets and a build without
+// the structure leaves clear — so a missing structure degrades to "no gating", not a crash.
 function parseHelloCaps(b) {
   const bit = (base, n) => (b[base + (n >> 3)] >> (n & 7)) & 1;
   if (!bit(HELLO_COMMANDS, CMD.HELLO)) return null; // structure absent → caller leaves everything enabled
@@ -1100,8 +1101,8 @@ const CAP_CMD_BTNS = [
   ["btnSetSpeed", CMD.SET_ANIMATION_SPEED], ["btnSetBright", CMD.SET_BRIGHTNESS],
   ["btnSetKeymap", CMD.SET_KEYBOARD_MAPPING], ["btnSetInputMode", CMD.SET_INPUT_MODE], ["btnReboot", CMD.REBOOT],
 ];
-// Gate the UI to what the board advertises. With caps===null (older firmware) nothing is
-// gated — every control stays as setConnected left it, preserving the pre-rc16 behavior.
+// Gate the UI to what the board advertises. With caps===null (build doesn't advertise them)
+// nothing is gated — every control stays as setConnected left it, preserving legacy behavior.
 function applyCaps() {
   const on = !!(device && device.opened);
   [...els.pixelFmt.options].forEach(o => gateOption(o, !caps || caps.hasPixelFormat(+o.value)));
@@ -1128,7 +1129,7 @@ function applyCaps() {
 }
 function renderCaps() {
   if (!els.iCaps) return;
-  if (!caps) { els.iCaps.textContent = device && device.opened ? "not advertised (pre-rc16)" : "—"; deviceInfo.caps = null; return; }
+  if (!caps) { els.iCaps.textContent = device && device.opened ? "not advertised by this build" : "—"; deviceInfo.caps = null; return; }
   const fmts = [[PIXEL_RGB, "RGB"], [PIXEL_RGBW, "RGBW"], [PIXEL_RGB565, "RGB565"]]
     .filter(([n]) => caps.hasPixelFormat(n)).map(([, s]) => s).join("/") || "none";
   const nCmds = caps.commands.reduce((a, x) => a + popcount(x), 0);
@@ -1525,14 +1526,14 @@ async function conformanceReport() {
       add("SUBSCRIBE events", r.status===0 ? "PASS" : "FAIL", `status ${STATUS[r.status]??r.status}`);
     } catch (e) { add("SUBSCRIBE events", "FAIL", e.message); }
 
-    // --- Capability advertisement (rc16 HELLO bitmaps) ---
+    // --- Capability advertisement (HLP 2.0 HELLO bitmaps) ---
     if (caps) {
       add("HELLO advertises capabilities", "PASS",
           `${caps.commands.reduce((a,x)=>a+popcount(x),0)} cmds, ${caps.pages.reduce((a,x)=>a+popcount(x),0)} pages, queue ${caps.queueLimit}`);
       const fmts = [[PIXEL_RGB,"RGB"],[PIXEL_RGBW,"RGBW"],[PIXEL_RGB565,"RGB565"]].filter(([n])=>caps.hasPixelFormat(n)).map(([,s])=>s).join("/");
       add("Advertised pixel formats", "INFO", fmts || "none");
     } else {
-      add("HELLO advertises capabilities", "INFO", "not advertised (pre-rc16 firmware) — capability gating disabled");
+      add("HELLO advertises capabilities", "INFO", "not advertised by this build — capability gating disabled");
     }
 
     // --- Claim / lease ---
@@ -1618,7 +1619,7 @@ function buildConformanceMarkdown(checks) {
   L.push("");
   L.push("- Generated: " + new Date().toISOString());
   L.push("- Device: " + (deviceInfo.product ?? "—") + " · protocol " + (deviceInfo.protocol ?? "—") + " · " + (deviceInfo.summary ?? "—"));
-  L.push("- Capabilities: " + (deviceInfo.caps ?? "not advertised (pre-rc16)"));
+  L.push("- Capabilities: " + (deviceInfo.caps ?? "not advertised by this build"));
   L.push("- Simplified lighting report: " + (deviceInfo.lightingReport ?? "not checked"));
   L.push("");
   L.push("| Result | Check | Detail |");
@@ -2058,6 +2059,21 @@ function rawRecord(dv) {
 }
 
 const PAGE_DECODERS = {
+  // Page 0 Identity: one record of up to 8 NUL-terminated strings packed back-to-back in
+  // group-bit order (each ≤48 bytes; a full 48-byte string carries no NUL). Only trailing
+  // groups are dropped when they don't fit the report, so walking in order labels correctly.
+  0: dv => {
+    const labels = ["board label","board config","platform","firmware version","version ID","build ID","build type","firmware file"];
+    const out = {}; let off = 0;
+    for (let g = 0; g < 8 && off < dv.byteLength; g++) {
+      let w = 0, s = "";
+      while (w < 48 && off + w < dv.byteLength && dv.getUint8(off + w) !== 0) { s += String.fromCharCode(dv.getUint8(off + w)); w++; }
+      out[labels[g]] = s || "—";
+      const onNul = (w < 48 && off + w < dv.byteLength); // stopped on a NUL (not the 48-cap, not end-of-record)
+      off += w + (onNul ? 1 : 0);
+    }
+    return out;
+  },
   1: dv => ({
     flags: flagsFmt(dv.getUint8(0), ["host frame shown","brightness unsaved","animations idle"]),
     "input mode": dv.getUint8(1), profile: dv.getUint8(2), player: dv.getUint8(3),
@@ -2079,6 +2095,22 @@ const PAGE_DECODERS = {
     "device types": "0x"+dv.getUint16(30,true).toString(16), "device selected": byteOrNone(dv.getUint8(32)),
   }),
   3: dv => ({ enum: enumFmt(dv.getUint8(0), ENUM_KINDS), value: dv.getInt16(1,true), name: recStr(dv,3,40) }),
+  // Page 4 Boot holds: fixed 15-byte records — Target group [0..3] + Hold group [4..14].
+  // Each record is one condition held at boot (button combo or GPIO pins) and what it enters.
+  4: dv => {
+    const o = {
+      kind: enumFmt(dv.getUint8(0), {0:"input mode",1:"web configurator",2:"UF2 bootloader"}),
+      mode: byteOrNone(dv.getUint8(1)),                                  // InputMode for kind 0, else 0xFF
+      profile: dv.getUint8(2) === 0xFF ? "saved" : dv.getUint8(2),      // page-9 profile, 0xFF = saved
+      flags: flagsFmt(dv.getUint8(3), ["locked"]),
+    };
+    if (dv.byteLength >= 15) {                                           // Hold group present (full record)
+      o.source = enumFmt(dv.getUint8(4), {0:"buttons",1:"pins"});
+      o.actions = [5,7,9].map(i => actionOrNone(dv.getInt16(i,true))).join(", "); // three GpioActions, 0x8000=none
+      o.pins = "0x" + dv.getUint32(11,true).toString(16).padStart(8,"0");         // GPIO pin mask (bit n = pin n)
+    }
+    return o;
+  },
   8: dv => ({
     "LED extent": dv.getUint16(0,true), "LED limit": dv.getUint16(2,true), "render rate": dv.getUint16(4,true)+" Hz",
     "color format": enumFmt(dv.getUint8(6), COLOR_FMT), flags: flagsFmt(dv.getUint8(7), ["white channel","USB host"]),
@@ -2256,7 +2288,7 @@ function buildLogText() {
   lines.push("Protocol: " + (deviceInfo.protocol ?? "—"));
   lines.push("Board ID: " + (deviceInfo.board ?? "—"));
   lines.push("Summary:  " + (deviceInfo.summary ?? "—"));
-  lines.push("Caps:     " + (deviceInfo.caps ?? "not advertised (pre-rc16)"));
+  lines.push("Caps:     " + (deviceInfo.caps ?? "not advertised by this build"));
   lines.push("LightRpt: " + (deviceInfo.lightingReport ?? "not checked"));
   lines.push("");
   lines.push("## Log (" + logLines.length + " lines)");
