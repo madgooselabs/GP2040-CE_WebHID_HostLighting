@@ -1,7 +1,7 @@
 # GP2040-CE Host Lighting — WebHID Tester
 
 A single-file, zero-dependency web page that drives a [GP2040-CE](https://gp2040-ce.info/)
-board's RGB LEDs live from the browser, using the **Host Lighting Protocol (HLP) 2.0**
+board's RGB LEDs live from the browser, using the **Host Lighting Protocol (HLP) 1.0**
 over WebHID. It's a hand-rolled port of the transport in
 [djGLiTCH/gp2040ce-hostlighting](https://github.com/djGLiTCH/gp2040ce-hostlighting)
 (the reference Python library).
@@ -10,26 +10,28 @@ over WebHID. It's a hand-rolled port of the transport in
 > `protocol.py`, and `tests/vectors/vectors.json` — but this has not yet been run
 > against real hardware. Treat the first run as verification.
 >
-> ✅ **HLP 2.0 is now upstream.** The Host Lighting add-on was merged into mainline
-> GP2040-CE on **2026-11-22** via
-> [OpenStickCommunity/GP2040-CE #1691](https://github.com/OpenStickCommunity/GP2040-CE/pull/1691)
-> (the fork's `hlp-v2.0` RCs — rc16…rc19 — were the test builds leading up to it). The
-> tester was verified against the **merged `main`** and needs **no protocol changes**:
-> every command ID, status code, request flag, addressing mode, pixel/chain format, event
-> bit, HELLO capability offset, GET_PAGE header, and the page 1/8/12/CLAIM/CONFIGURE
-> layouts all match the final protocol. Behaviors the tester already handles: a refused
-> non-CLAIM request returns status `CLAIMED` carrying the **current holder** at `[3..24]`
-> (token/name/generation decoded in the Explain log); the generation gate applies to reads
-> too; `SET_KEYBOARD_MAPPING` (0x34) is gated off by default (surfaced via capability
-> gating); and the simplified lighting-report interface is enabled with
-> `LIGHTING_REPORT_ENABLED` (off by default).
+> ✅ **Shipped in GP2040-CE 0.8.0** (released **2026-12-23**). The Host Lighting add-on is
+> now in a stable release, and the protocol was **renumbered `2.x` → `1.0`** for it (the
+> pre-release RCs reported `2.0`). The tester is synced to the 0.8.0 `main`. Two things
+> changed on the wire that this version handles:
+> - **Discovery usage is now `0xFF47` / `0x0001`** (was `0x0002`). A tester still filtering
+>   on `0x0002` would **not find a 0.8.0 board** — this is the one breaking change.
+> - **HELLO now reports protocol `1.0`** (`[7]=1`, `[8]=0`).
+>
+> New surface added since the 2.x pre-release, all decoded/driven here: **reactive LEDs** —
+> page **14** (pin, followed `GpioAction`, shared flag, down/up `ReactiveLEDMode`) and two
+> new addressing modes, **8** (reactive LED by ordinal) and **9** (reactive LED by action);
+> page **8 Summary** gained a reactive-LED count; page **4 Boot holds** grew to a 19-byte
+> record with a **64-bit** pin mask; and `GpioAction` gained the absolute-analog actions
+> (143–151). Everything else (command IDs, status codes, flags, pixel formats, HELLO
+> offsets, CLAIM/CONFIGURE, pages 0–3/9–13) is unchanged. The simplified lighting-report
+> interface is still enabled with `LIGHTING_REPORT_ENABLED` (off by default).
 
 ## Requirements
 
 - **Chrome or Edge** (desktop). Firefox/Safari do not implement WebHID.
 - A GP2040-CE board with the **Host Lighting add-on enabled** in firmware
-  (merged into mainline via [GP2040-CE #1691](https://github.com/OpenStickCommunity/GP2040-CE/pull/1691);
-  the add-on is **off by default**, so it must be enabled in the build/config).
+  (shipped in **0.8.0**; the add-on is **off by default**, so it must be enabled in the build/config).
 - The board must be in an input mode that exposes the vendor interface
   (XInput, Keyboard, Generic HID, or SInput). Console modes do **not** carry it.
 
@@ -46,7 +48,7 @@ python -m http.server 8000
 
 Then browse to `http://localhost:8000/` and click **Connect device**. In the
 chooser, pick the GP2040-CE Host Lighting interface (filtered by HID usage page
-`0xFF47` / usage `0x0002`).
+`0xFF47` / usage `0x0001`).
 
 ## Layout
 
@@ -79,7 +81,7 @@ longer Advanced panels. The lighting panels are split into two tabs:
    then stage LED runs (≤19 RGB pixels per 64-byte report) and commit.
 7. **Rainbow / Chase** → simple streaming demos.
 8. **Auto-renew** → a claim is a *lease* that only a repeated `CLAIM` renews (per
-   HLP 2.0 — `HELLO`/`KEEPALIVE` does **not** extend it). Auto-renew re-sends `CLAIM 0`
+   HLP 1.0 — `HELLO`/`KEEPALIVE` does **not** extend it). Auto-renew re-sends `CLAIM 0`
    with the same token/name/exclusive every ⅓ of the lease (default lease 2 s), reading
    the generation back each time, so the board doesn't fall back to onboard animations.
 9. **Animation & brightness** → `SET_ANIMATION` (index, or Off = `0xFFFF`),
@@ -154,9 +156,11 @@ panel exercises them:
 | 5 pin | a page-10 pin key | — |
 | 6 action | a `GpioAction` (signed i16) | a control/`button` name (B1, UP, S2…) |
 | 7 kind | a `LightType` (PLED1-4, CASE, TURBO…) | a `button` kind name |
+| 8 reactive LED | a reactive-LED ordinal (page 14) | — |
+| 9 reactive action | a `GpioAction` (signed i16) — all reactive LEDs following it | — |
 
-Entry modes (4/5/6/7) use the entry format `[3]` addr|fmt, `[4]` count, then
-`[address][RGB]` per entry — **action is a signed 16-bit value**. Get real action /
+Entry modes (4/5/6/7/8/9) use the entry format `[3]` addr|fmt, `[4]` count, then
+`[address][RGB]` per entry — **action is a signed 16-bit value** (modes 6 and 9). Get real action /
 kind / ordinal numbers from a page read or the bridge's `--list-lights`.
 
 **Precedence (phase 7):** reproduces the hlp-spice2x `hardware_lights` precedence
@@ -190,7 +194,7 @@ differently between builds.
   the Conformance report **skips** (rather than fails) anything not advertised. This
   **degrades gracefully**: a build that doesn't carry the bitmaps (where the region reads
   zero) is detected and *nothing* is gated — the tool behaves exactly as before.
-- **Simplified lighting report** (Advanced) — HLP 2.0 can also expose a separate,
+- **Simplified lighting report** (Advanced) — HLP 1.0 can also expose a separate,
   simplified HID interface (`lightingreport`) that is **not** HLP: a fixed report of
   3 bytes (R,G,B) per light that takes effect immediately, with no claim / stage /
   commit. It lives on a **different HID collection** (Generic Desktop, usage page
@@ -294,16 +298,17 @@ reply's record area (from byte 12) by the stride, and labels the fields:
 | 1 State | frame/brightness/idle flags, input mode, profile, player, animation, brightness step, takeover #, saved step, dpad, holder token/name, claim flags/gen, takeover mode, keepalive, brightness-applied |
 | 2 Input modes | mode, flags (lighting/detected/accepted), name, lighting iface, category, caps, USB host, auth, device type |
 | 3 Enum names | enum kind, value, name |
-| 4 Boot holds | kind (input mode / web configurator / UF2), input mode, profile, flags (locked), source (buttons/pins), three GpioActions, GPIO pin mask |
-| 8 Summary | extent, limit, render rate, color format, flags, brightness/speed steps, layouts, grid, profile/control/light/animation counts |
+| 4 Boot holds | kind (input mode / web configurator / UF2), input mode, profile, flags (locked), source (buttons/pins), three GpioActions, 64-bit GPIO pin mask |
+| 8 Summary | extent, limit, render rate, color format, flags, brightness/speed steps, layouts, grid, profile/control/light/animation/reactive-LED counts |
 | 9 Profiles | number, enabled flag, label |
 | 10 Controls | key (GPIO/Hall/PCF), action (GpioAction), flags, instance(s), first LED, grid rect, first light, light count |
 | 11 Keyboard map | action (GpioAction), HID code |
 | 12 Lights | first LED, count, kind (LightType), flags, owner pin/action/instance, grid cell, palette |
 | 13 Animations | enabled, idle/pressed/case effects (named), idle/pressed/case speeds |
+| 14 Reactive LEDs | pin, followed action (GpioAction), flags (shared), down/up mode (ReactiveLEDMode) |
 
-Any page without a field map falls back to a raw hex dump. Pages 5–7 and 14–15 are
-free, 16–23 are diagnostics (none defined in 2.0), and 24–31 are reserved.
+Any page without a field map falls back to a raw hex dump. Pages 5–7 and 15 are
+free, 16–23 are diagnostics (none defined in 1.0), and 24–31 are reserved.
 
 Enum values are shown as `n (Name)` — e.g. action `5 (B1)`, kind `1 (Case)`,
 effect `3 (Chase index)` — and sentinels are spelled out (`0xFFFF` → `off`/`unlit`,
@@ -315,7 +320,7 @@ so if a field looks off on real hardware, cross-check the raw hex in the log.
 
 | Thing | Value |
 |---|---|
-| Discovery | usage page `0xFF47`, usage `0x0002` (do **not** match VID/PID) |
+| Discovery | usage page `0xFF47`, usage `0x0001` (HLP protocol major 1; do **not** match VID/PID) |
 | Report | unnumbered, 64 bytes in + 64 bytes out |
 | Framing | `[0]` command, `[1]` sequence, `[2]` flags, `[3..63]` payload (LE) |
 | Reply | `cmd \| 0x80`, status in `[2]` (0 OK, 1 unsupported, 2 invalid, 3 stale, 4 claimed) |
